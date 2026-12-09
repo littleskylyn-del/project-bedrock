@@ -1,0 +1,150 @@
+name: Deploy Online Boutique
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'helm/**'
+      - 'k8s/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: online-boutique-production
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  CLUSTER: project-bedrock-cluster
+  NAMESPACE: online-boutique
+  TAG: ${{ github.sha }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.service }}
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        service:
+          - adservice
+          - cartservice
+          - checkoutservice
+          - currencyservice
+          - emailservice
+          - frontend
+          - loadgenerator
+          - paymentservice
+          - productcatalogservice
+          - recommendationservice
+          - shippingservice
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::308281188832:role/bedrock-github-actions
+          aws-region: us-east-1
+
+      - name: Build and push the commit-tagged image
+        shell: bash
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: |
+          set -euo pipefail
+          repo="project-bedrock/$SERVICE"
+          uri="$(aws ecr describe-repositories --repository-names "$repo" \
+            --query 'repositories[0].repositoryUri' --output text)"
+
+          aws ecr get-login-password |
+            docker login --username AWS --password-stdin "${uri%%/*}"
+
+          context="src/$SERVICE"
+          if [[ "$SERVICE" == "cartservice" ]]; then
+            context="src/cartservice/src"
+          fi
+
+          docker buildx build --platform linux/amd64 \
+            --tag "$uri:$TAG" --push "$context"
+
+          aws ecr describe-images --repository-name "$repo" \
+            --image-ids "imageTag=$TAG" \
+            --query 'imageDetails[0].imageDigest' --output text
+
+  deploy:
+    name: Deploy and check storefront
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::308281188832:role/bedrock-github-actions
+          aws-region: us-east-1
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.22.2
+
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: v1.37.0
+
+      - name: Deploy the shop and apply its Ingress
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws eks update-kubeconfig --name "$CLUSTER" --region "$AWS_REGION"
+
+          frontend_uri="$(aws ecr describe-repositories \
+            --repository-names project-bedrock/frontend \
+            --query 'repositories[0].repositoryUri' --output text)"
+          prefix="${frontend_uri%/frontend}"
+
+          redis="$(aws secretsmanager get-secret-value \
+            --secret-id project-bedrock/cart-redis \
+            --query SecretString --output text)"
+          echo "::add-mask::$redis"
+
+          helm upgrade --install onlineboutique ./helm-chart \
+            -n "$NAMESPACE" --create-namespace \
+            -f helm/values-eks.yaml \
+            --set images.repository="$prefix" \
+            --set-string images.tag="$TAG" \
+            --set-string cartDatabase.connectionString="$redis" \
+            --wait --timeout 10m
+
+          kubectl apply -f k8s/ingress.yaml
+
+      - name: Verify the public health endpoint
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl wait -n "$NAMESPACE" \
+            --for='jsonpath={.status.loadBalancer.ingress[0].hostname}' \
+            ingress/boutique-ingress --timeout=5m
+
+          alb="$(kubectl get ingress boutique-ingress -n "$NAMESPACE" \
+            -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')"
+
+          for attempt in {1..30}; do
+            if code="$(curl -sS -o /dev/null -w '%{http_code}' \
+              --connect-timeout 5 --max-time 10 "http://$alb/_healthz")" &&
+              [[ "$code" == "200" ]]; then
+              echo "Storefront returned HTTP 200 for commit $TAG"
+              exit 0
+            fi
+            sleep 5
+          done
+
+          echo "Storefront health check failed after 30 attempts."
+          exit 1
