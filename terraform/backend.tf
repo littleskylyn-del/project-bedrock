@@ -7,3 +7,5 @@ terraform {
     use_lockfile = true
   }
 }
+
+# The S3 backend uses a lockfile to coordinate local and CI applies.
