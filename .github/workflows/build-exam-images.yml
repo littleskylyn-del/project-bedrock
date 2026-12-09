@@ -1,0 +1,84 @@
+name: Build exam images
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: us-east-1
+  SOURCE_SHA: 035b5e9ab2aa1b8fc51cf41c6f45b532c2664530
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        service:
+          - frontend
+          - cartservice
+          - checkoutservice
+          - currencyservice
+          - emailservice
+          - loadgenerator
+          - paymentservice
+          - productcatalogservice
+          - recommendationservice
+          - shippingservice
+          - adservice
+
+    name: Build or verify ${{ matrix.service }}
+    env:
+      SERVICE: ${{ matrix.service }}
+
+    steps:
+      - name: Check out the exam source commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+
+      - name: Sign in to AWS with GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::308281188832:role/bedrock-github-actions
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Build missing image and verify its tag in ECR
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="project-bedrock/$SERVICE"
+
+          digest="$(aws ecr batch-get-image \
+            --repository-name "$repo" \
+            --image-ids "imageTag=$SOURCE_SHA" \
+            --query 'images[0].imageId.imageDigest' --output text)"
+
+          if [[ "$digest" == sha256:* ]]; then
+            echo "Already verified: $SERVICE ($digest)"
+            exit 0
+          fi
+
+          uri="$(aws ecr describe-repositories \
+            --repository-names "$repo" \
+            --query 'repositories[0].repositoryUri' --output text)"
+          aws ecr get-login-password |
+            docker login --username AWS --password-stdin "${uri%%/*}"
+
+          context="src/$SERVICE"
+          if [[ "$SERVICE" == cartservice ]]; then
+            context="src/cartservice/src"
+          fi
+
+          docker buildx build --platform linux/amd64 \
+            --tag "$uri:$SOURCE_SHA" --push "$context"
+
+          aws ecr describe-images \
+            --repository-name "$repo" \
+            --image-ids "imageTag=$SOURCE_SHA" \
+            --query 'imageDetails[0].imageDigest' --output text
