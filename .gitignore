@@ -1,0 +1,7 @@
+
+# Local Terraform files and rehearsal state
+**/.terraform/
+**/.terraform-emulator/
+*.tfstate
+*.tfstate.*
+emulator_override.tf
