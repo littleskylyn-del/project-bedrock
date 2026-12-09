@@ -1,0 +1,105 @@
+name: Terraform
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ['terraform/**']
+  push:
+    branches: [main]
+    paths: ['terraform/**']
+
+env:
+  AWS_REGION: us-east-1
+  TF_IN_AUTOMATION: "true"
+  TF_VAR_budget_email: ${{ secrets.BUDGET_EMAIL }}
+
+defaults:
+  run:
+    shell: bash
+    working-directory: terraform
+
+jobs:
+  plan:
+    name: Plan and comment
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::308281188832:role/bedrock-github-actions
+          aws-region: us-east-1
+
+      - name: Check formatting and validate
+        run: |
+          terraform fmt -check -recursive
+          terraform init -input=false
+          terraform validate
+
+      - name: Generate plan
+        run: |
+          terraform plan -input=false -no-color -out="$RUNNER_TEMP/bedrock.tfplan"
+
+      - name: Post plan summary to pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          report="$RUNNER_TEMP/terraform-comment.md"
+          echo '### Terraform plan' > "$report"
+          echo >> "$report"
+
+          terraform show -json "$RUNNER_TEMP/bedrock.tfplan" |
+            jq -r '
+              [
+                (.resource_changes[]? |
+                  select(.change.actions != ["no-op"]) |
+                  "- `\(.address)` — \(.change.actions | join(" → "))"),
+                ((.output_changes // {}) | to_entries[] |
+                  select(.value.actions != ["no-op"]) |
+                  "- Output `\(.key)` — \(.value.actions | join(" → "))")
+              ] |
+              if length == 0 then "No changes. Infrastructure matches the configuration."
+              else .[] end
+            ' >> "$report"
+
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$report"
+
+  apply:
+    name: Apply to production
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::308281188832:role/bedrock-github-actions
+          aws-region: us-east-1
+
+      - name: Initialize and apply
+        run: |
+          terraform init -input=false
+          terraform validate
+          terraform apply -input=false -auto-approve
